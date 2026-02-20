@@ -1,349 +1,343 @@
 import pandas as pd
-from arabizi_converter import ArabiziConverter
-from arabic_converter import DynamicArabiziConverter
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import time
-from functools import lru_cache
-import os
-import torch
 import re
+import time
+import os
+import json
+from pathlib import Path
+from multiprocessing import Pool, cpu_count
+from arabizi_converter import ArabiziConverter as ArabiziToArabicConverter
 
 os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
 os.environ['TRANSFORMERS_NO_ADVISORY_WARNINGS'] = '1'
-os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 
 import warnings
 warnings.filterwarnings('ignore')
 
-import huggingface_hub.hf_api
-def mock_list_repo_tree(self, *args, **kwargs):
-    if len(args) > 0 and 'additional_chat_templates' in str(args):
-        return iter([])
-    return iter([])
-huggingface_hub.hf_api.HfApi.list_repo_tree = mock_list_repo_tree
-
-from transformers import (
-    MBartForConditionalGeneration, 
-    MBart50TokenizerFast,
-    MarianMTModel,
-    MarianTokenizer
-)
+import ctranslate2
+import sentencepiece as spm
 
 
-class HuggingFaceTranslator:
-    """Hugging Face translation engine - replaces Google Translate"""
-    
-    def __init__(self):
-        print("[INIT] Loading translation models from Hugging Face...")
+_arabizi_converter = None
+
+def _init_arabizi_worker():
+    global _arabizi_converter
+    from arabizi_converter import ArabiziConverter
+    _arabizi_converter = ArabiziConverter(dialect='egyptian')
+
+def convert_arabizi_worker(text):
+    return _arabizi_converter.convert(text)
+
+
+class CTranslate2Translator:
+    def __init__(self, inter_threads=4, max_batch_size=12288):
+        print(f"\n{'='*80}")
+        print("LOADING CTRANSLATE2 - ULTIMATE OPTIMIZED")
+        print(f"{'='*80}")
         
-        try:
-            print("[INIT] Loading Helsinki-NLP/opus-mt-en-ar...")
-            self.en2ar_tokenizer = MarianTokenizer.from_pretrained(
-                "Helsinki-NLP/opus-mt-en-ar",
-                use_auth_token=False
-            )
-            self.en2ar_model = MarianMTModel.from_pretrained(
-                "Helsinki-NLP/opus-mt-en-ar",
-                use_auth_token=False
-            )
-            print("[INIT] ✓ English->Arabic model loaded")
-            
-            self.device = "cuda" if torch.cuda.is_available() else "cpu"
-            self.en2ar_model = self.en2ar_model.to(self.device)
-            
-            if self.device == "cuda":
-                self.en2ar_model = self.en2ar_model.half()
-                print("[INIT] ✓ FP16 mixed precision enabled")
-            
-            print(f"[INIT] Using device: {self.device}")
-            print("[INIT] Translation setup complete!")
-            self.model_type = "helsinki"
-            
-        except Exception as e:
-            print(f"[ERROR] Helsinki model failed: {e}")
-            print("[INFO] Trying mBART as backup...")
-            self._try_mbart()
+        model_path = Path("ct2-opus-mt-en-ar")
+        
+        print(f"\nModel directory contents:")
+        for f in sorted(model_path.glob("*")):
+            print(f"  {f.name}")
+        
+        self.translator = ctranslate2.Translator(
+            str(model_path),
+            device="cuda",
+            compute_type="float16",
+            inter_threads=inter_threads,
+            intra_threads=1
+        )
+        
+        self.max_batch_size = max_batch_size
+        
+        sp_candidates = [
+            model_path / "source.spm",
+            model_path / "spm.model",
+            model_path / "sentencepiece.model",
+        ]
+        
+        sp_model = None
+        for candidate in sp_candidates:
+            if candidate.exists():
+                sp_model = candidate
+                break
+        
+        if sp_model:
+            self.sp = spm.SentencePieceProcessor(model_file=str(sp_model))
+            print(f"✓ Using SentencePiece: {sp_model.name} (FAST)")
+            self.use_sp = True
+        else:
+            from transformers import MarianTokenizer
+            self.tokenizer = MarianTokenizer.from_pretrained("Helsinki-NLP/opus-mt-en-ar", use_fast=True)
+            self.use_sp = False
+            print(f"⚠️  SentencePiece not found, using MarianTokenizer (slower)")
+        
+        print(f"✓ Device: CUDA FP16")
+        print(f"✓ Inter threads: {inter_threads}")
+        print(f"✓ Max batch size (tokens): {max_batch_size}")
+        print(f"{'='*80}\n")
     
-    def _try_mbart(self):
-        try:
-            model_name = "facebook/mbart-large-50-many-to-many-mmt"
-            
-            self.tokenizer = MBart50TokenizerFast.from_pretrained(
-                model_name,
-                use_auth_token=False,
-                trust_remote_code=False,
-            )
-            
-            self.model = MBartForConditionalGeneration.from_pretrained(
-                model_name,
-                use_auth_token=False,
-                trust_remote_code=False,
-            )
-            
-            self.device = "cuda" if torch.cuda.is_available() else "cpu"
-            if torch.cuda.is_available():
-                self.model = self.model.cuda()
-                self.model = self.model.half()
-            
-            print(f"[INIT] ✓ mBART loaded on {self.device}")
-            self.model_type = "mbart"
-            
-        except Exception as e:
-            print(f"[FATAL] All translation models failed to load: {e}")
-            raise RuntimeError("Cannot load any translation models")
-    
-    def translate_batch(self, texts: list, max_length: int = 512) -> list:
-        """Translate batch of English texts to Arabic"""
-        if not texts or not isinstance(texts, list):
-            return texts
+    def translate_batch(self, texts):
+        if self.use_sp:
+            source_tokens = [self.sp.encode(text, out_type=str) for text in texts]
+        else:
+            batch = self.tokenizer(texts, padding=True, truncation=True, max_length=512)
+            source_tokens = [
+                self.tokenizer.convert_ids_to_tokens(ids) 
+                for ids in batch["input_ids"]
+            ]
         
-        valid_indices = [i for i, text in enumerate(texts) if text and isinstance(text, str)]
-        valid_texts = [texts[i] for i in valid_indices]
+        results = self.translator.translate_batch(
+            source_tokens,
+            beam_size=1,
+            batch_type="tokens",
+            max_batch_size=self.max_batch_size,
+            max_decoding_length=512
+        )
         
-        if not valid_texts:
-            return texts
-        
-        try:
-            if self.model_type == "helsinki":
-                inputs = self.en2ar_tokenizer(
-                    valid_texts,
-                    return_tensors="pt",
-                    truncation=True,
-                    max_length=max_length,
-                    padding=True
-                )
-                inputs = {k: v.to(self.device) for k, v in inputs.items()}
-                
-                with torch.no_grad():
-                    outputs = self.en2ar_model.generate(
-                        **inputs,
-                        max_length=max_length,
-                        num_beams=1,
-                        early_stopping=True
-                    )
-                
-                results = self.en2ar_tokenizer.batch_decode(outputs, skip_special_tokens=True)
-                
-            else:  # mBART
-                self.tokenizer.src_lang = "en_XX"
-                forced_bos_token_id = self.tokenizer.lang_code_to_id["ar_AR"]
-                
-                encoded = self.tokenizer(
-                    valid_texts,
-                    return_tensors="pt",
-                    truncation=True,
-                    max_length=max_length,
-                    padding=True
-                )
-                
-                if self.device == "cuda":
-                    encoded = {k: v.cuda() for k, v in encoded.items()}
-                
-                with torch.no_grad():
-                    generated_tokens = self.model.generate(
-                        **encoded,
-                        forced_bos_token_id=forced_bos_token_id,
-                        max_length=max_length,
-                        num_beams=1,
-                        early_stopping=True
-                    )
-                
-                results = self.tokenizer.batch_decode(generated_tokens, skip_special_tokens=True)
-            
-            full_results = texts.copy()
-            for i, idx in enumerate(valid_indices):
-                full_results[idx] = results[i]
-            
-            return full_results
-            
-        except Exception as e:
-            print(f"[ERROR] Batch translation failed: {e}")
-            return texts
+        if self.use_sp:
+            return [self.sp.decode(r.hypotheses[0]) for r in results]
+        else:
+            output_ids = [
+                self.tokenizer.convert_tokens_to_ids(r.hypotheses[0]) 
+                for r in results
+            ]
+            return self.tokenizer.batch_decode(output_ids, skip_special_tokens=True)
 
 
-class dataset_creator:
+class DatasetCleaner:
+    @staticmethod
+    def clean_text(text):
+        if not isinstance(text, str):
+            return ""
+        text = re.sub(r'http\S+|www\S+|@\w+|#\w+', '', text)
+        text = re.sub(r'[^\w\s\u0600-\u06FF]', ' ', text)
+        text = ' '.join(text.split())
+        return text.strip()
     
-    def __init__(self, batch_size=32):
+    @staticmethod
+    def is_valid_text(text):
+        if not text or not isinstance(text, str):
+            return False
+        text_clean = text.strip()
+        word_count = len(text_clean.split())
+        return 10 <= len(text_clean) <= 500 and word_count >= 3
+
+
+class StreamingDatasetCreator:
+    def __init__(self, chunk_size=100000, inter_threads=4, max_batch_size=12288):
         self.dataset = "combined_dataset.csv"
-        self.arabizi_to_arabic = ArabiziConverter()
-        self.arabic_to_arabizi = DynamicArabiziConverter()
-        self.batch_size = batch_size
+        self.output_dir = Path("output_shards")
+        self.output_dir.mkdir(exist_ok=True)
+        self.progress_file = "progress.json"
+        self.chunk_size = chunk_size
         
-        # Initialize Hugging Face translator instead of Google Translate
-        print("\n" + "="*60)
-        print("INITIALIZING HUGGING FACE TRANSLATION")
-        print("="*60)
-        self.translator = HuggingFaceTranslator()
-        print("="*60 + "\n")
+        self.arabizi_to_arabic = ArabiziToArabicConverter(dialect="levantine")
         
-        # Cache for translations
-        self._translation_cache = {}
-
-    def translate_parallel_smart(self, texts, max_workers=10):
-        """Translate using Hugging Face models with GPU batching"""
-        unique_texts = list(set(texts))
-        text_to_idx = {text: [] for text in unique_texts}
+        from arabizi_converter import ArabiziConverter
+        self.arabic_to_arabizi = ArabiziConverter(dialect='egyptian')
         
-        for idx, text in enumerate(texts):
-            text_to_idx[text].append(idx)
+        self.translator = CTranslate2Translator(inter_threads=inter_threads, max_batch_size=max_batch_size)
+        self.cleaner = DatasetCleaner()
         
-        print(f"      Unique texts: {len(unique_texts):,} (saving {len(texts) - len(unique_texts):,} duplicate calls)")
+        self.n_workers = max(1, cpu_count() - 2)
+    
+    def load_progress(self):
+        if Path(self.progress_file).exists():
+            try:
+                with open(self.progress_file, 'r') as f:
+                    return json.load(f)
+            except:
+                return {'last_chunk': -1, 'completed_chunks': []}
+        return {'last_chunk': -1, 'completed_chunks': []}
+    
+    def save_progress(self, chunk_idx):
+        progress = self.load_progress()
+        progress['last_chunk'] = chunk_idx
+        if chunk_idx not in progress['completed_chunks']:
+            progress['completed_chunks'].append(chunk_idx)
         
-        results = [None] * len(texts)
+        tmp_file = self.progress_file + ".tmp"
+        with open(tmp_file, 'w') as f:
+            json.dump(progress, f)
+        os.replace(tmp_file, self.progress_file)
+    
+    def chunk_is_done(self, chunk_idx):
+        done_marker = self.output_dir / f"chunk_{chunk_idx:04d}.done"
+        return done_marker.exists()
+    
+    def mark_chunk_done(self, chunk_idx):
+        done_marker = self.output_dir / f"chunk_{chunk_idx:04d}.done"
+        done_marker.write_text("ok")
+    
+    def translate_batch_streaming(self, texts, batch_size=2048):
+        results = []
         
-        # Process in batches using GPU
-        total_batches = (len(unique_texts) + self.batch_size - 1) // self.batch_size
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i:i + batch_size]
+            results.extend(self.translator.translate_batch(batch))
+            
+            if i % 10000 == 0 and i > 0:
+                import gc
+                gc.collect()
+        
+        return results
+    
+    def convert_arabizi_parallel(self, texts):
+        if len(texts) < 10000:
+            return [self.arabic_to_arabizi.convert(t) for t in texts]
+        
+        with Pool(self.n_workers, initializer=_init_arabizi_worker) as pool:
+            results = pool.map(convert_arabizi_worker, texts, chunksize=2000)
+        
+        return results
+    
+    def process_chunk(self, chunk_df, chunk_idx):
+        print(f"\n{'='*80}")
+        print(f"CHUNK {chunk_idx} ({len(chunk_df):,} rows)")
+        print(f"{'='*80}")
+        
+        print("  Cleaning...")
+        chunk_df = chunk_df.dropna(subset=['text'])
+        chunk_df['text'] = chunk_df['text'].apply(self.cleaner.clean_text)
+        chunk_df = chunk_df[chunk_df['text'].apply(self.cleaner.is_valid_text)]
+        chunk_df = chunk_df.drop_duplicates(subset=['text']).reset_index(drop=True)
+        print(f"  After cleaning: {len(chunk_df):,} rows")
+        
+        if len(chunk_df) == 0:
+            return None, None
+        
+        chunk_df['arabic_new'] = chunk_df['text']
+        chunk_df['arabizi_new'] = chunk_df['text']
+        
+        arabizi_mask = chunk_df['is_arabizi'] == 1
+        if arabizi_mask.any():
+            print(f"  Arabizi: {arabizi_mask.sum():,}")
+            texts = chunk_df.loc[arabizi_mask, 'text'].tolist()
+            chunk_df.loc[arabizi_mask, 'arabic_new'] = [
+                self.arabizi_to_arabic.arabizi_to_arabic(t) for t in texts
+            ]
+        
+        english_mask = chunk_df['is_english'] == 1
+        if english_mask.any():
+            print(f"  English→Arabic: {english_mask.sum():,}")
+            start = time.time()
+            
+            texts = chunk_df.loc[english_mask, 'text'].tolist()
+            arabic_translations = self.translate_batch_streaming(texts)
+            chunk_df.loc[english_mask, 'arabic_new'] = arabic_translations
+            
+            elapsed = time.time() - start
+            rate = len(texts) / (elapsed/60) if elapsed > 0 else 0
+            print(f"    {elapsed:.1f}s ({rate:.0f}/min)")
+            
+            print(f"  Arabic→Arabizi: {english_mask.sum():,}")
+            start = time.time()
+            arabizi_results = self.convert_arabizi_parallel(arabic_translations)
+            chunk_df.loc[english_mask, 'arabizi_new'] = arabizi_results
+            elapsed = time.time() - start
+            print(f"    {elapsed:.1f}s")
+            
+            del texts, arabic_translations, arabizi_results
+        
+        arabic_mask = chunk_df['is_arabic'] == 1
+        if arabic_mask.any():
+            print(f"  Arabic→Arabizi: {arabic_mask.sum():,}")
+            start = time.time()
+            texts = chunk_df.loc[arabic_mask, 'text'].tolist()
+            arabizi_results = self.convert_arabizi_parallel(texts)
+            chunk_df.loc[arabic_mask, 'arabizi_new'] = arabizi_results
+            elapsed = time.time() - start
+            print(f"    {elapsed:.1f}s")
+            
+            del texts, arabizi_results
+        
+        arabizi_pairs = None
+        if arabizi_mask.any():
+            arabizi_pairs = chunk_df[arabizi_mask][['text', 'arabic_new']].copy()
+            arabizi_pairs.columns = ['arabizi', 'arabic']
+        
+        return chunk_df, arabizi_pairs
+    
+    def process_full_dataset(self):
+        print("="*80)
+        print("ULTIMATE PRODUCTION PIPELINE")
+        print("CTranslate2 + Token batching + Parallel + Resumable + Streaming")
+        print("="*80)
+        
+        progress = self.load_progress()
+        last_completed = progress['last_chunk']
+        
+        print(f"\nChunk size: {self.chunk_size:,}")
+        print(f"Arabizi workers: {self.n_workers}")
+        
+        if last_completed >= 0:
+            print(f"⚠️  RESUMING from chunk {last_completed + 1}")
+        
+        final_csv = "translated_full_dataset.csv"
+        pairs_csv = "arabizi_to_arabic_full_pairs.csv"
+        
+        chunk_idx = 0
         start_time = time.time()
         
-        for batch_num, i in enumerate(range(0, len(unique_texts), self.batch_size), 1):
-            batch_texts = unique_texts[i:i + self.batch_size]
+        for chunk in pd.read_csv(self.dataset, chunksize=self.chunk_size):
+            if self.chunk_is_done(chunk_idx):
+                print(f"\n✓ Chunk {chunk_idx} already done (skipping)")
+                chunk_idx += 1
+                continue
             
-            # Check cache first
-            uncached_texts = []
-            uncached_indices = []
-            for j, text in enumerate(batch_texts):
-                if text in self._translation_cache:
-                    translation = self._translation_cache[text]
-                else:
-                    uncached_texts.append(text)
-                    uncached_indices.append(i + j)
+            processed_chunk, arabizi_pairs = self.process_chunk(chunk, chunk_idx)
             
-            # Translate uncached texts
-            if uncached_texts:
-                translations = self.translator.translate_batch(uncached_texts)
+            if processed_chunk is not None and len(processed_chunk) > 0:
+                output_file = self.output_dir / f"chunk_{chunk_idx:04d}.parquet"
+                processed_chunk.to_parquet(output_file, index=False, compression='snappy')
                 
-                # Cache results
-                for k, text in enumerate(uncached_texts):
-                    self._translation_cache[text] = translations[k]
+                final_exists = Path(final_csv).exists()
+                processed_chunk.to_csv(
+                    final_csv,
+                    mode='a' if final_exists else 'w',
+                    header=not final_exists,
+                    index=False
+                )
+                
+                if arabizi_pairs is not None and len(arabizi_pairs) > 0:
+                    pairs_exists = Path(pairs_csv).exists()
+                    arabizi_pairs.to_csv(
+                        pairs_csv,
+                        mode='a' if pairs_exists else 'w',
+                        header=not pairs_exists,
+                        index=False
+                    )
+                
+                self.mark_chunk_done(chunk_idx)
+                self.save_progress(chunk_idx)
+                
+                print(f"  ✓ Saved chunk {chunk_idx}")
+                
+                del processed_chunk, arabizi_pairs
+                import gc
+                gc.collect()
             
-            # Map translations back to original indices
-            for j, text in enumerate(batch_texts):
-                translation = self._translation_cache[text]
-                for idx in text_to_idx[text]:
-                    results[idx] = translation
-            
-            # Progress update
-            completed = min(i + self.batch_size, len(unique_texts))
-            pct = (completed * 100) // len(unique_texts)
-            elapsed = time.time() - start_time
-            rate = completed / (elapsed/60) if elapsed > 0 else 0
-            
-            if batch_num % 10 == 0 or batch_num == total_batches:
-                print(f"      Progress: {completed}/{len(unique_texts)} ({pct}%) | "
-                      f"Batch {batch_num}/{total_batches} | {rate:.1f} texts/min")
+            chunk_idx += 1
         
         total_time = time.time() - start_time
-        print(f"      ✓ Completed in {total_time:.1f}s ({total_time/len(unique_texts):.3f}s per unique text)")
+        print(f"\n{'='*80}")
+        print(f"✓✓✓ COMPLETE in {total_time/3600:.1f} hours ✓✓✓")
+        print(f"{'='*80}")
+        print(f"Output files:")
+        print(f"  • {final_csv}")
+        print(f"  • {pairs_csv}")
+        print(f"  • output_shards/ (parquet chunks)")
         
-        return results
-
-    def convert_to_arabizi_batch(self, arabic_texts):
-        results = []
-        for i, text in enumerate(arabic_texts):
-            results.append(self.arabic_to_arabizi.convert(text))
-            if (i + 1) % 5000 == 0:
-                print(f"      Progress: {i+1}/{len(arabic_texts)} ({(i+1)*100//len(arabic_texts)}%)")
-        return results
-
-    def process_dataset(self):
-        print("Loading dataset...")
-        df = pd.read_csv(self.dataset)
-        print(f"Total rows: {len(df):,}")
-        
-        arabizi_count = (df["is_arabizi"] == 1).sum()
-        english_count = (df["is_english"] == 1).sum()
-        arabic_count = (df["is_arabic"] == 1).sum()
-        
-        print(f"\nBreakdown:")
-        print(f"  Arabizi: {arabizi_count:,}")
-        print(f"  English: {english_count:,}")
-        print(f"  Arabic:  {arabic_count:,}")
-        
-        df["arabic_new"] = df["text"]
-        df["arabizi_new"] = df["text"]
-        
-        # Process Arabizi
-        arabizi_mask = df["is_arabizi"] == 1
-        if arabizi_mask.any():
-            print(f"\n{'='*60}")
-            print(f"[1/3] Processing Arabizi: {arabizi_mask.sum():,} rows")
-            print(f"{'='*60}")
-            
-            arabizi_texts = df.loc[arabizi_mask, "text"].tolist()
-            unique_arabizi = list(set(arabizi_texts))
-            print(f"    Unique texts: {len(unique_arabizi):,}")
-            
-            arabizi_to_arabic_map = {}
-            for i, text in enumerate(unique_arabizi):
-                arabizi_to_arabic_map[text] = self.arabizi_to_arabic.arabizi_to_arabic(text)
-                if (i + 1) % 1000 == 0:
-                    print(f"      Progress: {i+1}/{len(unique_arabizi)}")
-            
-            df.loc[arabizi_mask, "arabic_new"] = df.loc[arabizi_mask, "text"].map(arabizi_to_arabic_map)
-            print(f"  ✓ Completed")
-        
-        # Process English - NOW USING HUGGING FACE
-        english_mask = df["is_english"] == 1
-        if english_mask.any():
-            print(f"\n{'='*60}")
-            print(f"[2/3] Processing English: {english_mask.sum():,} rows")
-            print(f"{'='*60}")
-            
-            print("  Step 1: English → Arabic (Hugging Face GPU batching)")
-            english_texts = df.loc[english_mask, "text"].tolist()
-            
-            start_time = time.time()
-            arabic_translations = self.translate_parallel_smart(english_texts)
-            elapsed = time.time() - start_time
-            
-            df.loc[english_mask, "arabic_new"] = arabic_translations
-            print(f"  ✓ Translated in {elapsed:.1f}s ({elapsed/len(set(english_texts)):.3f}s per unique text)")
-            
-            print("  Step 2: Arabic → Arabizi")
-            arabizi_results = self.convert_to_arabizi_batch(arabic_translations)
-            df.loc[english_mask, "arabizi_new"] = arabizi_results
-            print(f"  ✓ Completed")
-        
-        # Process Arabic
-        arabic_mask = df["is_arabic"] == 1
-        if arabic_mask.any():
-            print(f"\n{'='*60}")
-            print(f"[3/3] Processing Arabic: {arabic_mask.sum():,} rows")
-            print(f"{'='*60}")
-            
-            arabic_texts = df.loc[arabic_mask, "text"].tolist()
-            unique_arabic = list(set(arabic_texts))
-            print(f"    Unique texts: {len(unique_arabic):,}")
-            
-            arabic_to_arabizi_map = {}
-            for i, text in enumerate(unique_arabic):
-                arabic_to_arabizi_map[text] = self.arabic_to_arabizi.convert(text)
-                if (i + 1) % 1000 == 0:
-                    print(f"      Progress: {i+1}/{len(unique_arabic)}")
-            
-            df.loc[arabic_mask, "arabizi_new"] = df.loc[arabic_mask, "text"].map(arabic_to_arabizi_map)
-            print(f"  ✓ Completed")
-        
-        # Save results
-        print(f"\n{'='*60}")
-        print("Saving final dataset...")
-        output_file = "translated_combined_dataset.csv"
-        df.to_csv(output_file, index=False)
-        
-        print(f"✓ Saved: {output_file}")
-        print(f"  Total rows: {len(df):,}")
-        print(f"{'='*60}")
+        if Path(self.progress_file).exists():
+            os.remove(self.progress_file)
+        print("\n✓ Cleanup done")
 
 
 if __name__ == "__main__":
-    print("="*60)
-    print("Dataset Creator - Hugging Face Translation")
-    print("="*60)
-    print("Using: Helsinki-NLP/opus-mt-en-ar (MarianMT)")
-    print("Fallback: facebook/mbart-large-50-many-to-many-mmt")
-    print("GPU acceleration enabled (if available)")
-    print("="*60)
-    print()
-    
-    run = dataset_creator(batch_size=32)
-    run.process_dataset()
+    creator = StreamingDatasetCreator(
+        chunk_size=100000,
+        inter_threads=4,
+        max_batch_size=12288
+    )
+    creator.process_full_dataset()

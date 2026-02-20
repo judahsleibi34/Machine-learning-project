@@ -1,0 +1,19 @@
+# Ignore everything by default
+*
+
+# Allow folders (so git can traverse)
+!*/
+
+# Allow python code
+!*.py
+
+# Allow git config files
+!.gitignore
+!.gitattributes
+
+# Allow docs (optional but recommended)
+!README.md
+!LICENSE
+
+# OPTIONAL: keep a small requirements file
+!requirements.txt
