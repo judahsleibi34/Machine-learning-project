@@ -1,55 +1,81 @@
 XGboost_params = {
-    'objective': 'multi:softprob',
-    'num_class': 3,
-    'tree_method': 'hist',
-    'device': 'cuda',
-    'max_depth': 8,            
-    'learning_rate': 0.08,     
-    'subsample': 0.95,         
-    'colsample_bytree': 0.95,  
-    'reg_alpha': 0.05,        
-    'reg_lambda': 0.8,         
-    'min_child_weight': 5,    
-    'gamma': 0.05,             
-    'max_delta_step': 1,       
-    'random_state': 42
+    "objective":        "multi:softprob",
+    "num_class":        3,
+    "eval_metric":      "mlogloss",
+    "tree_method":      "hist",
+    "device":           "cpu",
+    "verbosity":        0,
+    "seed":             42,
+    "eta":              0.1,
+    "max_depth":        6,
+    "subsample":        0.8,
+    "colsample_bytree": 0.8,
+    "lambda":           1.0,
+    "alpha":            0.0,
 }
+
+# XGboost_params_fine_tunned = {
+#     "objective": "multi:softprob",
+#     "num_class": 3,
+#     "eval_metric": "mlogloss",
+#     "tree_method": "hist",
+#     "device": "cuda",
+#     "verbosity": 0,
+#     "seed": 42,
+#     "eta": 0.10440040750544663,
+#     "max_depth": 6,
+#     "min_child_weight": 22,
+#     "subsample": 0.5102922471479012,
+#     "colsample_bytree": 0.978936896513396,
+#     "colsample_bylevel": 0.8827098485602951,
+#     "lambda": 0.0070689749506246055,
+#     "alpha": 0.005337032762603957,
+#     "gamma": 0.9170225492671691,
+#     "max_delta_step": 3
+# }
+
+# TfIdf_params_fine_tunned = {
+#     "word_max_features": 22000,
+#     "word_ngram_range": [
+#         1,
+#         3
+#     ],
+#     "char_max_features": 20000,
+#     "char_ngram_range": [
+#         3,
+#         4
+#     ],
+#     "sublinear_tf": true
+# }
+
+# BEST_N_ROUNDS = 1199
 
 XGboost_params_fine_tunned = {
-    'objective': 'multi:softprob',
-    'num_class': 3,
-    'tree_method': 'hist',
-    'device': 'cuda',
-
-    'max_depth': 8,
-    'learning_rate': 0.28105083271838444,
-    'subsample': 0.7407717791641437,
-    'colsample_bytree': 0.68308417101794,
-
-    'min_child_weight': 8,
-    'gamma': 0.10386549321685289,
-    'reg_alpha': 0.19627348382035315,
-    'reg_lambda': 0.4903906914157351,
-
-    'max_delta_step': 1,
-    'random_state': 42
+    "objective": "multi:softprob",
+    "num_class": 3,
+    "eval_metric": "mlogloss",
+    "tree_method": "hist",
+    "device": "cuda",
+    "verbosity": 0,
+    "seed": 42,
+    "eta": 0.10440040750544663,
+    "max_depth": 6,
+    "min_child_weight": 22,
+    "subsample": 0.5102922471479012,
+    "colsample_bytree": 0.978936896513396,
+    "colsample_bylevel": 0.8827098485602951,
+    "lambda": 0.0070689749506246055,
+    "alpha": 0.005337032762603957,
+    "gamma": 0.9170225492671691,
+    "max_delta_step": 3
 }
 
-SVM_params = {
-    'C': 1.0,                    # Regularization parameter (lower = more regularization)
-    'max_iter': 2000,            # Maximum number of iterations
-    'dual': False,               # Use primal optimization (recommended when n_samples > n_features)
-    'class_weight': 'balanced',  # Automatically adjust weights for imbalanced classes
-    'loss': 'squared_hinge',     # Loss function (squared_hinge is smoother)
-    'penalty': 'l2',             # Regularization norm (l2 is default and usually works well)
-    'tol': 1e-4,                 # Tolerance for stopping criterion
-    'verbose': 1                 # Show training progress
+TfIdf_params_fine_tunned = {
+    "word_max_features": 22000,
+    "word_ngram_range": (1, 3),
+    "char_max_features": 20000,
+    "char_ngram_range": (3, 4),
+    "sublinear_tf": True
 }
 
-# Optimization:
-# Optimization completed in 798.81 seconds
-
-# Best parameters: {'max_depth': 8, 'learning_rate': 0.28105083271838444, 'subsample': 0.7407717791641437, 'colsample_bytree': 0.68308417101794, 'min_child_weight': 8, 'gamma': 0.10386549321685289, 'reg_alpha': 0.19627348382035315, 'reg_lambda': 0.4903906914157351}
-# Best accuracy: 0.9475339681591011
-
-XGboost_params_tunned= {}
+BEST_N_ROUNDS = 1199
